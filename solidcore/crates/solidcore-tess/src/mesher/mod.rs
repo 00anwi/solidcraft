@@ -49,6 +49,7 @@ pub(crate) mod collar;
 pub(crate) mod coons;
 pub(crate) mod cutgrid;
 pub(crate) mod edges;
+pub(crate) mod fast_eval;
 pub(crate) mod grid;
 pub(crate) mod guided;
 pub(crate) mod motorcycle;
@@ -66,8 +67,8 @@ pub use crate::stats::PlanStats;
 pub use crate::stats::RefusedFace;
 pub use size::MAX_ANGLE_BOUNDARY;
 
+use crate::hash::{BitsMap, BitsSet};
 use crate::vec::VecExt as _;
-use std::collections::HashMap;
 
 use solidcore_convert as kernel;
 
@@ -1052,7 +1053,7 @@ fn boundary(
         reach,
     };
     // Each vertex's parameters, from the first edge use of the face to start there.
-    let mut at_vertex: HashMap<u32, [f64; 2]> = HashMap::new();
+    let mut at_vertex: BitsMap<u32, [f64; 2]> = BitsMap::default();
     // The face's vertices placed so far, by cell of a grid as fine as the chord tolerance: the
     // nearness below is never farther than that, so the vertex's own cell and its neighbours hold
     // every candidate (a face of 100,000 vertices is not searched once per vertex).
@@ -1070,9 +1071,9 @@ fn boundary(
             }
         })
     };
-    let mut placed: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
+    let mut placed: BitsMap<[i64; 3], Vec<u32>> = BitsMap::default();
     // The vertex pairs an edge of the face joins.
-    let joined: std::collections::HashSet<(u32, u32)> = face_edges(face)
+    let joined: BitsSet<(u32, u32)> = face_edges(face)
         .filter_map(|oe| b.edges.get(oe.edge as usize))
         .map(|e| {
             (
@@ -1089,13 +1090,21 @@ fn boundary(
             )
         })
     };
+    let mut fast_s = fast_eval::FastSurface::new(s);
     // Each loop's nodes that are another edge's node (see [`edges::snap`]).
     let mut snapped: Vec<Vec<bool>> = Vec::with_capacity(face.loops.len());
+    let mut any_snapped = false;
     for l in &face.loops {
         let Loop::Edges { edges } = l else { continue };
-        let (mut pts, mut uvs): (Vec<Vec3>, Vec<[f64; 2]>) = (Vec::new(), Vec::new());
-        let mut segs: Vec<(u32, u32)> = Vec::new();
-        let mut shared: Vec<bool> = Vec::new();
+        let loop_cap: usize = edges
+            .iter()
+            .filter_map(|oe| nodes.get(oe.edge as usize))
+            .map(|n| n.points.len().saturating_sub(1))
+            .sum();
+        let (mut pts, mut uvs): (Vec<Vec3>, Vec<[f64; 2]>) =
+            (Vec::with_capacity(loop_cap), Vec::with_capacity(loop_cap));
+        let mut segs: Vec<(u32, u32)> = Vec::with_capacity(loop_cap);
+        let mut shared: Vec<bool> = Vec::with_capacity(loop_cap);
         // Where the previous edge ended, and the periods its pcurve was moved by.
         let (mut end, mut shift): (Option<[f64; 2]>, [f64; 2]) = (None, [0.0; 2]);
         for oe in edges {
@@ -1121,7 +1130,12 @@ fn boundary(
             // The edge's own tolerance: how far its curve may stand off the face.
             let accept = (rules.tol * 10.0).max(1e-6) + edge.tolerance.max(0.0);
             let mut ep: Vec<Vec3> = n.points.clone();
-            let mut es: Vec<bool> = n.params.iter().map(|t| n.snapped.contains(t)).collect();
+            let mut es: Vec<bool> = if n.snapped.is_empty() {
+                vec![false; n.params.len()]
+            } else {
+                any_snapped = true;
+                n.params.iter().map(|t| n.snapped.contains(t)).collect()
+            };
             let mut eq: Vec<[f64; 2]> = Vec::with_capacity(ep.len());
             let pcurve = solidcore_convert::curve2(&oe.pcurve).evaluator();
             for (k, (t, p)) in n.params.iter().zip(&n.points).enumerate() {
@@ -1130,7 +1144,7 @@ fn boundary(
                     .and_then(|pc| pc.eval(t.clamp(p0, p1)))
                     .ok_or_else(|| fail(oe.edge, format!("its pcurve does not evaluate at t = {t}")))?;
                 let q = map.to_eval(q);
-                let on = s.derivs(q[0], q[1]).map(|d| d.0).ok_or_else(|| {
+                let on = fast_s.derivs(q[0], q[1]).map(|d| d.0).ok_or_else(|| {
                     fail(
                         oe.edge,
                         format!("node {k}: the surface does not evaluate at {q:?}"),
@@ -1186,7 +1200,12 @@ fn boundary(
                         // the record's corners a hair apart (a planar boolean's, where a cut-out's
                         // corner touches another loop's corner) are one point of the face, so its
                         // loops touch there instead of crossing.
-                        let same = vertex_point(v).and_then(|(p, tv)| {
+                        let same = if placed.is_empty() {
+                            None
+                        } else {
+                            vertex_point(v)
+                        }
+                        .and_then(|(p, tv)| {
                             let [x, y, z] = key(p);
                             let near = (-1..=1).flat_map(|i| {
                                 (-1..=1)
@@ -1262,32 +1281,34 @@ fn boundary(
     // that edge too, the node takes the other's parameters, so the face's boundary passes one
     // point of its (u, v) twice (a pinch) and does not cross itself there. Its own pcurve puts it
     // within the chord tolerance of that point, not on it.
-    for (l, flags) in snapped.iter().enumerate() {
-        for (k, _) in flags.iter().enumerate().filter(|(_, f)| **f) {
-            let Some((&p, &q)) = out
-                .loops
-                .get(l)
-                .and_then(|lp| lp.pts.get(k).zip(lp.uv.get(k)))
-            else {
-                continue;
-            };
-            let partner = out
-                .loops
-                .iter()
-                .zip(&snapped)
-                .flat_map(|(lp, fs)| lp.pts.iter().zip(&lp.uv).zip(fs))
-                .filter(|((r, _), f)| !**f && **r == p)
-                .map(|((_, w), _)| *w)
-                .min_by(|a, b| det::hypot(a[0] - q[0], a[1] - q[1]).total_cmp(&det::hypot(b[0] - q[0], b[1] - q[1])));
-            if let (Some(mut w), Some(slot)) = (partner, out.loops.get_mut(l).and_then(|lp| lp.uv.get_mut(k))) {
-                for (d, per) in dom.period.into_iter().enumerate() {
-                    if per.is_some()
-                        && let Some(wd) = w.get_mut(d)
-                    {
-                        *wd = uv::unwrap(*wd, comp(&q, d), per);
+    if any_snapped {
+        for (l, flags) in snapped.iter().enumerate() {
+            for (k, _) in flags.iter().enumerate().filter(|(_, f)| **f) {
+                let Some((&p, &q)) = out
+                    .loops
+                    .get(l)
+                    .and_then(|lp| lp.pts.get(k).zip(lp.uv.get(k)))
+                else {
+                    continue;
+                };
+                let partner = out
+                    .loops
+                    .iter()
+                    .zip(&snapped)
+                    .flat_map(|(lp, fs)| lp.pts.iter().zip(&lp.uv).zip(fs))
+                    .filter(|((r, _), f)| !**f && **r == p)
+                    .map(|((_, w), _)| *w)
+                    .min_by(|a, b| det::hypot(a[0] - q[0], a[1] - q[1]).total_cmp(&det::hypot(b[0] - q[0], b[1] - q[1])));
+                if let (Some(mut w), Some(slot)) = (partner, out.loops.get_mut(l).and_then(|lp| lp.uv.get_mut(k))) {
+                    for (d, per) in dom.period.into_iter().enumerate() {
+                        if per.is_some()
+                            && let Some(wd) = w.get_mut(d)
+                        {
+                            *wd = uv::unwrap(*wd, comp(&q, d), per);
+                        }
                     }
+                    *slot = w;
                 }
-                *slot = w;
             }
         }
     }
@@ -2905,7 +2926,7 @@ fn mesh_seeds(
     // The points taken so far, by cell of a grid a side wide: every point nearer than the gap
     // is in the cell of the seed or a neighbour.
     let cell = |p: Vec3| [p.x, p.y, p.z].map(|x| (x / h).floor() as i64);
-    let mut taken: crate::hash::BitsMap<[i64; 3], Vec<Vec3>> = crate::hash::BitsMap::default();
+    let mut taken: BitsMap<[i64; 3], Vec<Vec3>> = BitsMap::default();
     for p in fixed {
         taken.entry(cell(*p)).or_default().push(*p);
     }
@@ -3445,14 +3466,14 @@ fn plan_face(
                 Purpose::Mesh(_) => uv::domain(s).period,
             },
         };
-        let refinement = sag::refine(s, tol, &poles, &fixed, &mut all, &mut triangles, limits);
+        let mut refinement = sag::refine(s, tol, &poles, &fixed, &mut all, &mut triangles, limits);
         if refinement.capped {
             caps.push(crate::Cap::Refine);
         }
         // The mesh path's triangles are the surface's Delaunay ones, shaped in 3D: flips toward
         // the surface's normals, for shading, would undo their shape.
         if matches!(purpose, Purpose::Display) {
-            sag::flip_with_pos(s, tol, &poles, &refinement.pos, &all, &mut triangles);
+            refinement.flip(s, tol, &poles, &all, &mut triangles);
         }
         // Measure finished triangles with their held positions when a bound or a remaining
         // departure involving the shared boundary can leave them outside the tolerance.
@@ -3848,7 +3869,8 @@ fn closed_boundary(
     }
     // By value: −0.0 and 0.0 are one point.
     let key = |q: &[f64; 2]| [(q[0] + 0.0).to_bits(), (q[1] + 0.0).to_bits()];
-    let mut first: HashMap<[u64; 2], u32> = HashMap::with_capacity(uvs.len());
+    let mut first: BitsMap<[u64; 2], u32> =
+        BitsMap::with_capacity_and_hasher(uvs.len().min(fixed.len()), std::hash::BuildHasherDefault::default());
     for (i, q) in uvs.iter().enumerate().take(fixed.len()) {
         let i = i as u32;
         let f = *first.entry(key(q)).or_insert(i);
@@ -3858,29 +3880,41 @@ fn closed_boundary(
     }
     let side = |a: u32, b: u32| {
         let (a, b) = (root(&one, a), root(&one, b));
-        (a != b).then_some((a.min(b), a.max(b)))
+        (a != b).then_some((u64::from(a.min(b)) << 32) | u64::from(a.max(b)))
     };
-    let mut sides: HashMap<(u32, u32), u32> = HashMap::with_capacity(triangles.len() * 3);
-    for t in triangles {
-        for [a, b, _] in (0..3).map(|e| rot3(*t, e)) {
-            if let Some(k) = side(a, b) {
-                *sides.entry(k).or_default() += 1;
-            }
-        }
-    }
     // Each boundary side has a triangle for every time the loops run along it: one, or two for
     // a slit (a side run out and back, where the face meets itself along a line: a hole's wall
-    // touching the wall round it), one triangle either side.
-    let mut runs: HashMap<(u32, u32), u32> = HashMap::new();
+    // touching the wall round it), one triangle either side. Count only boundary sides instead
+    // of hashing every interior triangle edge.
+    let boundary_segs: usize = ranges.iter().map(std::ops::Range::len).sum();
+    let mut runs: BitsMap<u64, (u32, u32)> =
+        BitsMap::with_capacity_and_hasher(boundary_segs, std::hash::BuildHasherDefault::default());
     for r in ranges {
         for k in 0..r.len() {
             let (a, b) = segment(r, k);
             if let Some(k) = side(a, b) {
-                *runs.entry(k).or_default() += 1;
+                runs.entry(k).or_insert((0, 0)).0 += 1;
             }
         }
     }
-    runs.iter().all(|(k, n)| sides.get(k).copied() == Some(*n))
+    let max_b = ranges
+        .iter()
+        .map(|r| r.end)
+        .max()
+        .unwrap_or(0)
+        .max(fixed.len());
+    for &[v0, v1, v2] in triangles {
+        for (a, b) in [(v0, v1), (v1, v2), (v2, v0)] {
+            if (a as usize) < max_b
+                && (b as usize) < max_b
+                && let Some(k) = side(a, b)
+                && let Some(counts) = runs.get_mut(&k)
+            {
+                counts.1 += 1;
+            }
+        }
+    }
+    runs.values().all(|&(want, got)| want == got)
 }
 
 #[cfg(test)]

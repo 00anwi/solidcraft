@@ -126,11 +126,12 @@ impl Face {
         }
         let Some(&other) = q.get(1 - d) else { return ask() };
         let key = (d, other.to_bits(), reach.to_bits());
-        if let Some(&known) = self.lock().get(&key) {
+        let mut map = self.lock();
+        if let Some(&known) = map.get(&key) {
             return Ok(known);
         }
         let answer = ask()?;
-        self.lock().insert(key, answer);
+        map.insert(key, answer);
         Ok(answer)
     }
 
