@@ -7,30 +7,324 @@
 //! conforming. Sides on the face's boundary are never split: they are the edges' own nodes,
 //! which the neighbouring face shares.
 
+use std::cmp::Ordering;
+use std::collections::hash_map::Entry;
+
+use crate::hash::{BitsMap, BitsSet};
 use crate::vec::VecExt as _;
-use crate::hash::BitsMap;
 
 use solidcore::Vec3;
-
-use super::rot3;
 use solidcore::math::det;
+
+use super::fast_eval::FastSurface;
+use super::rot3;
+
+/// Sentinel in [`EdgeMap`] for an empty second triangle slot.
+const EMPTY_TRI: u32 = u32::MAX;
+/// Sentinel in [`EdgeMap`] when an edge has more than two triangles (stored in `overflow`).
+const OVERFLOW_TRI: u32 = u32::MAX - 1;
+
+/// Allocation-free edge-to-triangles map for manifold (1- or 2-triangle) edges, spilling only
+/// edges with 3+ incident triangles to `overflow`.
+struct EdgeMap {
+    map: BitsMap<u64, [u32; 2]>,
+    overflow: BitsMap<u64, Vec<u32>>,
+}
+
+/// Triangles removed from an edge when splitting it, inline for 0..=2 triangles.
+enum RemovedTris {
+    Inline([u32; 2], usize),
+    Many(Vec<u32>),
+}
+
+impl RemovedTris {
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline(buf, len) => buf.get(..*len).unwrap_or(&[]),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+}
+
+impl EdgeMap {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            map: BitsMap::with_capacity_and_hasher(cap, std::hash::BuildHasherDefault::default()),
+            overflow: BitsMap::default(),
+        }
+    }
+
+    fn from_tris(tris: &[[u32; 3]]) -> Self {
+        let mut sides = Self::with_capacity(tris.len().saturating_add(tris.len() >> 1).saturating_add(16));
+        for (ti, t) in tris.iter().enumerate() {
+            let ti = ti as u32;
+            sides.push(edge_key(t[0], t[1]), ti);
+            sides.push(edge_key(t[1], t[2]), ti);
+            sides.push(edge_key(t[2], t[0]), ti);
+        }
+        sides
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[inline]
+    fn contains_key(&self, e: u64) -> bool {
+        self.map.contains_key(&e)
+    }
+
+    #[inline]
+    fn push(&mut self, e: u64, ti: u32) {
+        match self.map.entry(e) {
+            Entry::Vacant(v) => {
+                if ti < OVERFLOW_TRI {
+                    v.insert([ti, EMPTY_TRI]);
+                } else {
+                    v.insert([OVERFLOW_TRI, OVERFLOW_TRI]);
+                    self.overflow.entry(e).or_default().push(ti);
+                }
+            }
+            Entry::Occupied(mut o) => {
+                let slot = o.get_mut();
+                if slot[1] == EMPTY_TRI && ti < OVERFLOW_TRI {
+                    slot[1] = ti;
+                } else if slot[0] == OVERFLOW_TRI {
+                    self.overflow.entry(e).or_default().push(ti);
+                } else {
+                    let mut ts = Vec::with_capacity(3);
+                    ts.push(slot[0]);
+                    if slot[1] != EMPTY_TRI {
+                        ts.push(slot[1]);
+                    }
+                    ts.push(ti);
+                    *slot = [OVERFLOW_TRI, OVERFLOW_TRI];
+                    self.overflow.insert(e, ts);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn insert_two(&mut self, e: u64, t1: u32, t2: u32) {
+        if t1 < OVERFLOW_TRI && t2 < OVERFLOW_TRI {
+            self.map.insert(e, [t1, t2]);
+        } else {
+            self.map.insert(e, [OVERFLOW_TRI, OVERFLOW_TRI]);
+            self.overflow.insert(e, vec![t1, t2]);
+        }
+    }
+
+    #[inline]
+    fn two(&self, e: u64) -> Option<[u32; 2]> {
+        let &[a, b] = self.map.get(&e)?;
+        if a != OVERFLOW_TRI {
+            (b != EMPTY_TRI).then_some([a, b])
+        } else if let Some(ts) = self.overflow.get(&e)
+            && let &[x, y] = ts.as_slice()
+        {
+            Some([x, y])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn has_two(&self, e: u64) -> bool {
+        self.two(e).is_some()
+    }
+
+    #[inline]
+    fn remove(&mut self, e: u64) {
+        if let Some([a, _]) = self.map.remove(&e)
+            && a == OVERFLOW_TRI
+        {
+            self.overflow.remove(&e);
+        }
+    }
+
+    fn remove_all(&mut self, e: u64) -> RemovedTris {
+        let Some([a, b]) = self.map.remove(&e) else {
+            return RemovedTris::Inline([0, 0], 0);
+        };
+        if a == OVERFLOW_TRI {
+            RemovedTris::Many(self.overflow.remove(&e).unwrap_or_default())
+        } else if b == EMPTY_TRI {
+            RemovedTris::Inline([a, 0], 1)
+        } else {
+            RemovedTris::Inline([a, b], 2)
+        }
+    }
+
+    #[inline]
+    fn retag(&mut self, e: u64, from: u32, to: u32) {
+        let Some(slot) = self.map.get_mut(&e) else { return };
+        if slot[0] == OVERFLOW_TRI {
+            if let Some(ts) = self.overflow.get_mut(&e) {
+                for t in ts.iter_mut() {
+                    if *t == from {
+                        *t = to;
+                    }
+                }
+            }
+            return;
+        }
+        if to < OVERFLOW_TRI {
+            if slot[0] == from {
+                slot[0] = to;
+            }
+            if slot[1] == from {
+                slot[1] = to;
+            }
+        } else {
+            let mut ts = Vec::with_capacity(2);
+            ts.push(if slot[0] == from { to } else { slot[0] });
+            if slot[1] != EMPTY_TRI {
+                ts.push(if slot[1] == from { to } else { slot[1] });
+            }
+            *slot = [OVERFLOW_TRI, OVERFLOW_TRI];
+            self.overflow.insert(e, ts);
+        }
+    }
+
+    /// Sort every 2-triangle pair into ascending triangle-index order (matching a fresh scan of
+    /// `0..tris.len()`) and return all interior edges sorted ascending.
+    fn normalize_and_collect_interior(&mut self) -> Vec<u64> {
+        let mut queue = Vec::with_capacity(self.map.len());
+        for (&e, slot) in self.map.iter_mut() {
+            if slot[0] != OVERFLOW_TRI {
+                if slot[1] != EMPTY_TRI {
+                    if slot[0] > slot[1] {
+                        slot.swap(0, 1);
+                    }
+                    queue.push(e);
+                }
+            } else if let Some(ts) = self.overflow.get_mut(&e) {
+                ts.sort_unstable();
+                if ts.len() == 2 {
+                    queue.push(e);
+                }
+            }
+        }
+        queue.sort_unstable();
+        queue
+    }
+}
+
+/// Per-vertex cache of [`Poles::at`]: `0` = uncached, otherwise `1 | (u_pole << 1) | (v_pole << 2)`.
+struct PoleCache {
+    flags: Vec<u8>,
+}
+
+impl PoleCache {
+    fn new(len: usize) -> Self {
+        Self { flags: vec![0; len] }
+    }
+
+    #[inline]
+    fn flags_of(&mut self, poles: &Poles, i: u32, q: [f64; 2]) -> u8 {
+        let idx = i as usize;
+        if let Some(&f) = self.flags.get(idx)
+            && f != 0
+        {
+            return f;
+        }
+        let [pu, pv] = poles.at(q);
+        let encoded = 1 | (u8::from(pu) << 1) | (u8::from(pv) << 2);
+        if idx >= self.flags.len() {
+            self.flags.resize(idx + 1, 0);
+        }
+        if let Some(slot) = self.flags.get_mut(idx) {
+            *slot = encoded;
+        }
+        encoded
+    }
+
+    #[inline]
+    fn mean2(&mut self, poles: &Poles, a: u32, qa: [f64; 2], b: u32, qb: [f64; 2]) -> [f64; 2] {
+        let fa = self.flags_of(poles, a, qa);
+        let fb = self.flags_of(poles, b, qb);
+        if (fa | fb) == 1 {
+            return [((0.0 + qa[0]) + qb[0]) / 2.0, ((0.0 + qa[1]) + qb[1]) / 2.0];
+        }
+        mean_with_flags(&[(qa, fa), (qb, fb)])
+    }
+
+    #[inline]
+    fn mean3(
+        &mut self,
+        poles: &Poles,
+        a: u32,
+        qa: [f64; 2],
+        b: u32,
+        qb: [f64; 2],
+        c: u32,
+        qc: [f64; 2],
+    ) -> [f64; 2] {
+        let fa = self.flags_of(poles, a, qa);
+        let fb = self.flags_of(poles, b, qb);
+        let fc = self.flags_of(poles, c, qc);
+        if (fa | fb | fc) == 1 {
+            return [
+                (((0.0 + qa[0]) + qb[0]) + qc[0]) / 3.0,
+                (((0.0 + qa[1]) + qb[1]) + qc[1]) / 3.0,
+            ];
+        }
+        mean_with_flags(&[(qa, fa), (qb, fb), (qc, fc)])
+    }
+}
+
+fn mean_with_flags(qs: &[([f64; 2], u8)]) -> [f64; 2] {
+    let mut free_sum = [0.0; 2];
+    let mut free_cnt = [0usize; 2];
+    let mut all_sum = [0.0; 2];
+    for &(q, f) in qs {
+        let flags = [(f & 2) != 0, (f & 4) != 0];
+        for (((all, sum), cnt), (x, pole)) in all_sum
+            .iter_mut()
+            .zip(&mut free_sum)
+            .zip(&mut free_cnt)
+            .zip(q.into_iter().zip(flags))
+        {
+            *all += x;
+            if !pole {
+                *sum += x;
+                *cnt += 1;
+            }
+        }
+    }
+    let n = qs.len().max(1) as f64;
+    [
+        if free_cnt[0] > 0 { free_sum[0] / free_cnt[0] as f64 } else { all_sum[0] / n },
+        if free_cnt[1] > 0 { free_sum[1] / free_cnt[1] as f64 } else { all_sum[1] / n },
+    ]
+}
 
 pub(crate) struct Refinement {
     pub(crate) capped: bool,
-    pub(crate) pos: Vec<Vec3>,
+    pos: Vec<Vec3>,
     displaced: Vec<bool>,
+    sides: Option<EdgeMap>,
+    pole_flags: Vec<u8>,
 }
 
 impl Refinement {
+    /// Flip interior edges reusing the 3D positions, edge map, and pole flags built by [`refine`].
+    pub(crate) fn flip(&mut self, s: &super::poles::Face, tol: f64, poles: &Poles, uv: &[[f64; 2]], tris: &mut [[u32; 3]]) {
+        flip_impl(s, tol, poles, &self.pos, uv, tris, self.sides.take(), &mut self.pole_flags);
+    }
+
     /// Whether actual samples on triangles affected by a displaced held node miss the chord
     /// tolerance. Only those triangles need probing before deciding to measure the whole mesh.
     pub(crate) fn boundary_has_residual(&self, s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[Vec3], uv: &[[f64; 2]], tris: &[[u32; 3]]) -> bool {
         if !self.displaced.contains(&true) {
             return false;
         }
-        let at = |i: u32| fixed.get(i as usize).copied().or_else(|| point_at(s, *uv.get(i as usize)?));
+        let mut fast = FastSurface::new(s);
+        let mut pole_cache = PoleCache { flags: self.pole_flags.clone() };
         tris.iter().filter(|t| t.iter().any(|&i| self.displaced.get(i as usize) == Some(&true))).any(|t| {
-            triangle_sag(s, poles, uv, t, &at).into_iter().any(|d| d.is_none_or(|d| d > tol))
+            triangle_sag_direct(&mut fast, poles, &mut pole_cache, fixed, uv, t).into_iter().any(|d| d.is_none_or(|d| d > tol))
         })
     }
 }
@@ -42,100 +336,125 @@ pub(crate) struct RefineLimits {
     pub(crate) seam_periods: [Option<f64>; 2],
 }
 
+#[inline]
+fn at_fast(fast: &mut FastSurface<'_>, q: [f64; 2]) -> Vec3 {
+    fast.derivs(q[0], q[1]).map_or(Vec3::ZERO, |d| d.0)
+}
+
+#[inline]
+fn point_fast(fast: &mut FastSurface<'_>, q: [f64; 2]) -> Option<Vec3> {
+    fast.derivs(q[0], q[1]).map(|(p, _, _)| p).filter(|p| p.is_finite())
+}
+
+#[inline]
+fn off_fast(fast: &mut FastSurface<'_>, q: [f64; 2], c: Vec3) -> f64 {
+    match fast.derivs(q[0], q[1]) {
+        Some((p, su, sv)) => su.cross(sv).normalized().map_or_else(|| p.dist(c), |n| (p - c).dot(n).abs()),
+        None => Vec3::ZERO.dist(c),
+    }
+}
+
 /// Split triangles whose curvature takes them farther than `tol` from the surface, adding
 /// at most the point limit. For the curvature comparison use the surface point at each corner's
 /// parameters where it evaluates. Held positions still determine side lengths and shape.
 pub(crate) fn refine(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[Vec3], uv: &mut Vec<[f64; 2]>, tris: &mut Vec<[u32; 3]>, limits: RefineLimits) -> Refinement {
-    let at = |q: [f64; 2]| s.derivs(q[0], q[1]).map_or(Vec3::ZERO, |d| d.0);
+    let mut fast = FastSurface::new(s);
     if !(tol.is_finite() && tol > 0.0) || tris.is_empty() {
-        let pos = uv.iter().enumerate().map(|(i, q)| fixed.get(i).copied().unwrap_or_else(|| at(*q))).collect();
-        return Refinement { capped: false, pos, displaced: Vec::new() };
+        let pos = uv.iter().enumerate().map(|(i, q)| fixed.get(i).copied().unwrap_or_else(|| at_fast(&mut fast, *q))).collect();
+        return Refinement { capped: false, pos, displaced: Vec::new(), sides: None, pole_flags: Vec::new() };
     }
     let mut displaced = Vec::with_capacity(fixed.len());
     let surface_boundary: Vec<Vec3> = uv.iter().zip(fixed).map(|(&q, &held)| {
         // A changed chart or a degenerate node need not evaluate here. Its held position
         // still gives the existing comparison and the mesh is not refused for this probe.
-        let point = point_at(s, q).unwrap_or(held);
+        let point = point_fast(&mut fast, q).unwrap_or(held);
         displaced.push(point != held);
         point
     }).collect();
     let surface_corner = |i: u32, actual| surface_boundary.get(i as usize).copied().unwrap_or(actual);
-    let mean = |qs: &[[f64; 2]]| poles.mean(qs);
-    // How far the flat point `c` lies from the surface, measured along the normal at the surface
-    // point of the same parameters: those parameters need not be the nearest (a straight line in
-    // the parameters is no geodesic near a pole), and only the departure across the surface
-    // counts. Where the normal is undefined (a pole), the whole distance.
-    let off = |q: [f64; 2], c: Vec3| match s.derivs(q[0], q[1]) {
-        Some((p, su, sv)) => su.cross(sv).normalized().map_or_else(|| p.dist(c), |n| (p - c).dot(n).abs()),
-        None => Vec3::ZERO.dist(c),
-    };
-    let mut pos: Vec<Vec3> = uv.iter().enumerate().map(|(i, q)| fixed.get(i).copied().unwrap_or_else(|| at(*q))).collect();
+    let mut pos: Vec<Vec3> = uv.iter().enumerate().map(|(i, q)| fixed.get(i).copied().unwrap_or_else(|| at_fast(&mut fast, *q))).collect();
     // No side is split below this length: a surface whose parameters bend sharply (at a pole) is
     // not chased to the last bit.
     let shortest = tol * 1e-3;
-    let mut sides: BitsMap<(u32, u32), Vec<u32>> = BitsMap::with_capacity_and_hasher(tris.len() * 2, std::hash::BuildHasherDefault::default());
-    for (ti, t) in tris.iter().enumerate() {
-        for [a, b, _] in (0..3).map(|k| rot3(*t, k)) {
-            sides.entry(key(a, b)).or_default().push(ti as u32);
-        }
-    }
-    let mut sag_of: BitsMap<(u32, u32), f64> = BitsMap::default();
+    let mut sides = EdgeMap::from_tris(tris);
+    let mut sag_of: BitsMap<u64, f64> = BitsMap::with_capacity_and_hasher(sides.len(), std::hash::BuildHasherDefault::default());
+    let mut pole_cache = PoleCache::new(uv.len());
     let limit = uv.len().saturating_add(limits.points);
     for edge in overlapping_seam_edges(uv, fixed, &sides, poles, limits.seam_periods) {
-        let Some((a, b)) = uv.get(edge.0 as usize).zip(uv.get(edge.1 as usize)) else { continue };
+        let (ea, eb) = edge_ends(edge);
+        let Some((a, b)) = uv.get(ea as usize).zip(uv.get(eb as usize)) else { continue };
         // Sample the midpoint of this lift in the chart. The short route around the seam
         // can have the same endpoints, so the straight 3D chord does not choose the route.
         let middle = [a[0].midpoint(b[0]), a[1].midpoint(b[1])];
-        let Some(point) = point_at(s, middle) else { continue };
-        let Ok(vertex) = u32::try_from(uv.len()) else { return Refinement { capped: true, pos, displaced } };
+        let Some(point) = point_fast(&mut fast, middle) else { continue };
+        let Ok(vertex) = u32::try_from(uv.len()) else {
+            return Refinement { capped: true, pos, displaced, sides: Some(sides), pole_flags: pole_cache.flags };
+        };
         if uv.len() >= limit {
-            return Refinement { capped: true, pos, displaced };
+            return Refinement { capped: true, pos, displaced, sides: Some(sides), pole_flags: pole_cache.flags };
         }
         uv.push(middle);
         pos.push(point);
-        split_side(tris, &mut sides, edge, vertex);
+        split_side(tris, &mut sides, edge, vertex, None);
     }
+    let cos_150 = det::cos(150.0_f64.to_radians());
+    let cos_90 = det::cos(90.0_f64.to_radians());
     let mut queue: Vec<u32> = (0..tris.len() as u32).rev().collect();
     while let Some(ti) = queue.pop() {
         if uv.len() >= limit {
-            return Refinement { capped: true, pos, displaced };
+            return Refinement { capped: true, pos, displaced, sides: Some(sides), pole_flags: pole_cache.flags };
         }
         let Some(&t) = tris.get(ti as usize) else { continue };
-        let p = |i: u32| pos.get(i as usize).copied();
-        let q = |i: u32| uv.get(i as usize).copied();
-        let (Some(pa), Some(pb), Some(pc), Some(qa), Some(qb), Some(qc)) = (p(t[0]), p(t[1]), p(t[2]), q(t[0]), q(t[1]), q(t[2])) else {
+        let (Some(pa), Some(pb), Some(pc), Some(qa), Some(qb), Some(qc)) = (
+            pos.get(t[0] as usize).copied(),
+            pos.get(t[1] as usize).copied(),
+            pos.get(t[2] as usize).copied(),
+            uv.get(t[0] as usize).copied(),
+            uv.get(t[1] as usize).copied(),
+            uv.get(t[2] as usize).copied(),
+        ) else {
             continue;
         };
         // Sides inside the face (two triangles on them), long enough to split, with their sag.
-        let mut inner: Vec<(f64, f64, (u32, u32))> = Vec::with_capacity(3);
-        for [a, b, _] in (0..3).map(|k| rot3(t, k)) {
-            let e = key(a, b);
-            if sides.get(&e).is_none_or(|ts| ts.len() != 2) {
+        // Track the worst side directly (matching `Iterator::max_by`: ties pick the later side).
+        let mut worst: Option<(f64, u64)> = None;
+        for (a, b, xa, xb, ua, ub) in [
+            (t[0], t[1], pa, pb, qa, qb),
+            (t[1], t[2], pb, pc, qb, qc),
+            (t[2], t[0], pc, pa, qc, qa),
+        ] {
+            let e = edge_key(a, b);
+            if !sides.has_two(e) {
                 continue;
             }
-            let (Some(xa), Some(xb), Some(ua), Some(ub)) = (p(a), p(b), q(a), q(b)) else { continue };
             let len = xa.dist(xb);
             if len <= shortest {
                 continue;
             }
-            let sag = *sag_of.entry(e).or_insert_with(|| {
-                off(mean(&[ua, ub]), (surface_corner(a, xa) + surface_corner(b, xb)) * 0.5)
-            });
-            inner.push((sag, len, e));
+            let sag = match sag_of.entry(e) {
+                Entry::Occupied(o) => *o.get(),
+                Entry::Vacant(v) => {
+                    let mid = pole_cache.mean2(poles, a, ua, b, ub);
+                    let val = off_fast(&mut fast, mid, (surface_corner(a, xa) + surface_corner(b, xb)) * 0.5);
+                    *v.insert(val)
+                }
+            };
+            if worst.is_none_or(|(ws, _)| ws.total_cmp(&sag) != Ordering::Greater) {
+                worst = Some((sag, e));
+            }
         }
         // The surface's departure from a flat triangle is about quadratic over it: at the
         // centroid it is 4/9 of the sum of the sags at the sides' middles, which splitting a side
         // inside the face divides by four. A triangle whose middle is off splits its side inside
         // the face that sags most, while that side still contributes; what is left comes from
         // its boundary sides, which the edges' own sampling keeps within the tolerance.
-        let worst = inner.iter().max_by(|x, y| x.0.total_cmp(&y.0)).copied();
         let split = match worst {
-            Some((sag, _, e)) if sag > tol => e,
-            Some((sag, _, e)) if sag > 0.25 * tol => {
-                let centroid = mean(&[qa, qb, qc]);
+            Some((sag, e)) if sag > tol => e,
+            Some((sag, e)) if sag > 0.25 * tol => {
                 let [a, b, c] = t;
+                let centroid = pole_cache.mean3(poles, a, qa, b, qb, c, qc);
                 let center = (surface_corner(a, pa) + surface_corner(b, pb) + surface_corner(c, pc)) * (1.0 / 3.0);
-                if off(centroid, center) > tol {
+                if off_fast(&mut fast, centroid, center) > tol {
                     e
                 } else {
                     continue;
@@ -150,10 +469,10 @@ pub(crate) fn refine(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[V
         // goes across an obtuse triangle's shorter side: that triangle's longest side is split
         // first, and so on along the path (Rivara's longest-edge propagation, its lengths growing,
         // so it ends). Only sides inside the face are split.
-        let mut split = flat_long_side(&t, &pos, &sides, shortest, 150.0).unwrap_or(split);
+        let mut split = flat_long_side(&t, &pos, &sides, shortest, cos_150).unwrap_or(split);
         let mut from = ti;
-        while let Some(&across) = sides.get(&split).and_then(|ts| ts.iter().find(|&&o| o != from)) {
-            match tris.get(across as usize).and_then(|o| flat_long_side(o, &pos, &sides, shortest, 90.0)) {
+        while let Some(across) = sides.two(split).and_then(|[x, y]| if x != from { Some(x) } else if y != from { Some(y) } else { None }) {
+            match tris.get(across as usize).and_then(|o| flat_long_side(o, &pos, &sides, shortest, cos_90)) {
                 Some(long) if long != split => (split, from) = (long, across),
                 _ => break,
             }
@@ -162,31 +481,32 @@ pub(crate) fn refine(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[V
         if from != ti {
             queue.push(ti);
         }
-        let (Some(ua), Some(ub)) = (q(split.0), q(split.1)) else { continue };
-        let m = mean(&[ua, ub]);
+        let (sa, sb) = edge_ends(split);
+        let (Some(&ua), Some(&ub)) = (uv.get(sa as usize), uv.get(sb as usize)) else { continue };
+        let m = pole_cache.mean2(poles, sa, ua, sb, ub);
         let mi = uv.len() as u32;
         uv.push(m);
-        pos.push(at(m));
+        pos.push(at_fast(&mut fast, m));
         sag_of.remove(&split);
-        queue.extend(split_side(tris, &mut sides, split, mi));
+        split_side(tris, &mut sides, split, mi, Some(&mut queue));
     }
-    Refinement { capped: false, pos, displaced }
+    Refinement { capped: false, pos, displaced, sides: Some(sides), pole_flags: pole_cache.flags }
 }
 
 /// Chart edges that become an interior edge with extra triangle uses when the seam is welded.
 fn overlapping_seam_edges(
     uv: &[[f64; 2]],
     fixed: &[Vec3],
-    sides: &BitsMap<(u32, u32), Vec<u32>>,
+    sides: &EdgeMap,
     poles: &Poles<'_>,
     periods: [Option<f64>; 2],
-) -> Vec<(u32, u32)> {
+) -> Vec<u64> {
     if periods.iter().all(Option::is_none) {
         return Vec::new();
     }
     let mut by_point = BitsMap::default();
     let mut copies = BitsMap::default();
-    let mut shared = crate::hash::BitsSet::default();
+    let mut shared = BitsSet::default();
     let span = |a: [f64; 2], b: [f64; 2]| {
         [(a[0] - b[0]).abs(), (a[1] - b[1]).abs()]
     };
@@ -221,14 +541,15 @@ fn overlapping_seam_edges(
     if shared.is_empty() {
         return Vec::new();
     }
-    let mut by_ends = std::collections::BTreeMap::<_, (bool, Vec<_>)>::new();
-    for (&(a, b), on) in sides {
+    let mut by_ends = std::collections::BTreeMap::<u64, (bool, Vec<(u32, u32)>)>::new();
+    for &e in sides.map.keys() {
+        let (a, b) = edge_ends(e);
         let (pa, pb) = (copies.get(&a).copied().unwrap_or(a), copies.get(&b).copied().unwrap_or(b));
         if pa == pb || !(shared.contains(&pa) || shared.contains(&pb)) {
             continue;
         }
-        let (boundary, interior) = by_ends.entry(key(pa, pb)).or_default();
-        if on.len() == 2 {
+        let (boundary, interior) = by_ends.entry(edge_key(pa, pb)).or_default();
+        if sides.has_two(e) {
             interior.push((a, b));
         } else {
             *boundary = true;
@@ -246,26 +567,22 @@ fn overlapping_seam_edges(
         let keep = usize::from(!boundary);
         if inner.len() > keep {
             inner.sort_unstable_by(|&a, &b| turns(a).total_cmp(&turns(b)).then_with(|| a.cmp(&b)));
-            split.extend(inner.into_iter().skip(keep));
+            split.extend(inner.into_iter().skip(keep).map(|(a, b)| edge_key(a, b)));
         }
     }
     split
-}
-
-/// Finite surface point at `q`, which may lack a regular normal at a pole.
-fn point_at(s: &super::poles::Face, q: [f64; 2]) -> Option<Vec3> {
-    s.derivs(q[0], q[1]).map(|(p, _, _)| p).filter(|p| p.is_finite())
 }
 
 /// The farthest the finished triangles lie from the surface (mm) at their middles and their
 /// sides' middles, along the surface normal there, using the held boundary positions. Also
 /// counts how many of those middles could not be measured (a shared side counts twice).
 pub(crate) fn worst(s: &super::poles::Face, poles: &Poles, fixed: &[Vec3], uv: &[[f64; 2]], tris: &[[u32; 3]]) -> (f64, usize) {
-    let pos: Vec<Option<Vec3>> = uv.iter().enumerate().map(|(i, q)| fixed.get(i).copied().or_else(|| point_at(s, *q))).collect();
-    let at = |i: u32| pos.get(i as usize).copied().flatten();
+    let mut fast = FastSurface::new(s);
+    let mut pole_cache = PoleCache::new(uv.len());
+    let pos: Vec<Option<Vec3>> = uv.iter().enumerate().map(|(i, q)| fixed.get(i).copied().or_else(|| point_fast(&mut fast, *q))).collect();
     let (mut worst, mut unmeasured) = (0.0f64, 0usize);
     for t in tris {
-        for d in triangle_sag(s, poles, uv, t, &at) {
+        for d in triangle_sag_pos(&mut fast, poles, &mut pole_cache, &pos, uv, t) {
             match d {
                 Some(d) => worst = worst.max(d),
                 None => unmeasured += 1,
@@ -275,19 +592,68 @@ pub(crate) fn worst(s: &super::poles::Face, poles: &Poles, fixed: &[Vec3], uv: &
     (worst, unmeasured)
 }
 
-fn triangle_sag(s: &super::poles::Face, poles: &Poles, uv: &[[f64; 2]], t: &[u32; 3], at: &impl Fn(u32) -> Option<Vec3>) -> [Option<f64>; 4] {
-    let corner = |i: u32| Some((at(i)?, *uv.get(i as usize)?));
-    let [Some((a, qa)), Some((b, qb)), Some((c, qc))] = t.map(corner) else { return [None; 4] };
-    let off = |q: [f64; 2], x: Vec3| {
-        let (p, su, sv) = s.derivs(q[0], q[1])?;
+fn triangle_sag_direct(
+    fast: &mut FastSurface<'_>,
+    poles: &Poles,
+    pole_cache: &mut PoleCache,
+    fixed: &[Vec3],
+    uv: &[[f64; 2]],
+    t: &[u32; 3],
+) -> [Option<f64>; 4] {
+    let [i0, i1, i2] = *t;
+    let (Some(&qa), Some(&qb), Some(&qc)) = (uv.get(i0 as usize), uv.get(i1 as usize), uv.get(i2 as usize)) else {
+        return [None; 4];
+    };
+    let Some(a) = fixed.get(i0 as usize).copied().or_else(|| point_fast(fast, qa)) else { return [None; 4] };
+    let Some(b) = fixed.get(i1 as usize).copied().or_else(|| point_fast(fast, qb)) else { return [None; 4] };
+    let Some(c) = fixed.get(i2 as usize).copied().or_else(|| point_fast(fast, qc)) else { return [None; 4] };
+    triangle_sag_eval(fast, poles, pole_cache, (i0, a, qa), (i1, b, qb), (i2, c, qc))
+}
+
+fn triangle_sag_pos(
+    fast: &mut FastSurface<'_>,
+    poles: &Poles,
+    pole_cache: &mut PoleCache,
+    pos: &[Option<Vec3>],
+    uv: &[[f64; 2]],
+    t: &[u32; 3],
+) -> [Option<f64>; 4] {
+    let [i0, i1, i2] = *t;
+    let (Some(a), Some(b), Some(c), Some(&qa), Some(&qb), Some(&qc)) = (
+        pos.get(i0 as usize).copied().flatten(),
+        pos.get(i1 as usize).copied().flatten(),
+        pos.get(i2 as usize).copied().flatten(),
+        uv.get(i0 as usize),
+        uv.get(i1 as usize),
+        uv.get(i2 as usize),
+    ) else {
+        return [None; 4];
+    };
+    triangle_sag_eval(fast, poles, pole_cache, (i0, a, qa), (i1, b, qb), (i2, c, qc))
+}
+
+fn triangle_sag_eval(
+    fast: &mut FastSurface<'_>,
+    poles: &Poles,
+    pole_cache: &mut PoleCache,
+    (ia, a, qa): (u32, Vec3, [f64; 2]),
+    (ib, b, qb): (u32, Vec3, [f64; 2]),
+    (ic, c, qc): (u32, Vec3, [f64; 2]),
+) -> [Option<f64>; 4] {
+    let mut off = |q: [f64; 2], x: Vec3| {
+        let (p, su, sv) = fast.derivs(q[0], q[1])?;
         let d = su.cross(sv).normalized().map_or_else(|| p.dist(x), |n| (p - x).dot(n).abs());
         d.is_finite().then_some(d)
     };
+    let m0 = pole_cache.mean3(poles, ia, qa, ib, qb, ic, qc);
+    let m1 = pole_cache.mean2(poles, ia, qa, ib, qb);
+    let m2 = pole_cache.mean2(poles, ib, qb, ic, qc);
+    let m3 = pole_cache.mean2(poles, ic, qc, ia, qa);
     [
-        off(poles.mean(&[qa, qb, qc]), (a + b + c) * (1.0 / 3.0)),
-        off(poles.mean(&[qa, qb]), (a + b) * 0.5),
-        off(poles.mean(&[qb, qc]), (b + c) * 0.5),
-        off(poles.mean(&[qc, qa]), (c + a) * 0.5),
+        off(m0, (a + b + c) * (1.0 / 3.0)),
+        off(m1, (a + b) * 0.5),
+        off(m2, (b + c) * 0.5),
+        off(m3, (c + a) * 0.5),
     ]
 }
 
@@ -324,88 +690,175 @@ impl<'a> Poles<'a> {
         self.flags.borrow_mut().insert(key, f);
         f
     }
-
-    /// The mean of parameter points, as the surface point between them: at a pole the parameter
-    /// along the degenerate direction is free (the pole copy carries a neighbour's), so there the
-    /// mean takes it from the other points alone.
-    fn mean(&self, qs: &[[f64; 2]]) -> [f64; 2] {
-        let mut free_sum = [0.0; 2];
-        let mut free_cnt = [0usize; 2];
-        let mut all_sum = [0.0; 2];
-        for &q in qs {
-            let flags = self.at(q);
-            for (((all, sum), cnt), (x, pole)) in all_sum.iter_mut().zip(&mut free_sum).zip(&mut free_cnt).zip(q.into_iter().zip(flags)) {
-                *all += x;
-                if !pole {
-                    *sum += x;
-                    *cnt += 1;
-                }
-            }
-        }
-        let n = qs.len().max(1) as f64;
-        [
-            if free_cnt[0] > 0 { free_sum[0] / free_cnt[0] as f64 } else { all_sum[0] / n },
-            if free_cnt[1] > 0 { free_sum[1] / free_cnt[1] as f64 } else { all_sum[1] / n },
-        ]
-    }
 }
 
-/// The longest side of triangle `t` when the angle opposite it is past `degrees` and the side lies
-/// inside the face (two triangles on it) and is long enough to split.
-fn flat_long_side(t: &[u32; 3], pos: &[Vec3], sides: &BitsMap<(u32, u32), Vec<u32>>, shortest: f64, degrees: f64) -> Option<(u32, u32)> {
-    let p = |i: u32| pos.get(i as usize).copied();
-    let len = |i: u32, j: u32| p(i).zip(p(j)).map(|(a, b)| a.dist(b));
+/// The longest side of triangle `t` when the angle opposite it is past the angle whose cosine is
+/// `cos_limit` and the side lies inside the face (two triangles on it) and is long enough to split.
+fn flat_long_side(t: &[u32; 3], pos: &[Vec3], sides: &EdgeMap, shortest: f64, cos_limit: f64) -> Option<u64> {
     let [t0, t1, t2] = *t;
-    let lengths = [len(t0, t1)?, len(t1, t2)?, len(t2, t0)?];
+    let (Some(&p0), Some(&p1), Some(&p2)) = (pos.get(t0 as usize), pos.get(t1 as usize), pos.get(t2 as usize)) else {
+        return None;
+    };
+    let lengths = [p0.dist(p1), p1.dist(p2), p2.dist(p0)];
     let k = lengths.iter().enumerate().max_by(|i, j| i.1.total_cmp(j.1))?.0;
     let [l, a, b] = rot3(lengths, k);
-    let [ta, tb, _] = rot3(*t, k);
-    let side = key(ta, tb);
-    let inside = sides.get(&side).is_some_and(|ts| ts.len() == 2) && l > shortest;
-    let flat = a > 0.0 && b > 0.0 && (a * a + b * b - l * l) / (2.0 * a * b) < det::cos(degrees.to_radians());
-    (inside && flat).then_some(side)
-}
-
-fn key(a: u32, b: u32) -> (u32, u32) {
-    (a.min(b), a.max(b))
-}
-
-/// Move triangle `from` to `to` in the list of side `(a, b)`.
-fn retag(sides: &mut BitsMap<(u32, u32), Vec<u32>>, a: u32, b: u32, from: u32, to: u32) {
-    if let Some(ts) = sides.get_mut(&key(a, b)) {
-        for t in ts.iter_mut().filter(|t| **t == from) {
-            *t = to;
-        }
+    if !(l > shortest && a > 0.0 && b > 0.0 && (a * a + b * b - l * l) / (2.0 * a * b) < cos_limit) {
+        return None;
     }
+    let [ta, tb, _] = rot3(*t, k);
+    let side = edge_key(ta, tb);
+    sides.has_two(side).then_some(side)
+}
+
+#[inline]
+fn edge_key(a: u32, b: u32) -> u64 {
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    (u64::from(lo) << 32) | u64::from(hi)
+}
+
+#[inline]
+fn edge_ends(e: u64) -> (u32, u32) {
+    ((e >> 32) as u32, e as u32)
 }
 
 /// Split side `e` at the new point `m`: each triangle on it becomes two, in its own winding.
-/// The triangles touched, old and new.
-fn split_side(tris: &mut Vec<[u32; 3]>, sides: &mut BitsMap<(u32, u32), Vec<u32>>, e: (u32, u32), m: u32) -> Vec<u32> {
-    let on = sides.remove(&e).unwrap_or_default();
-    let mut touched = Vec::with_capacity(4);
-    for ti in on {
+/// Appends touched triangles (old and new) directly to `queue` when provided.
+fn split_side(tris: &mut Vec<[u32; 3]>, sides: &mut EdgeMap, e: u64, m: u32, mut queue: Option<&mut Vec<u32>>) {
+    let on = sides.remove_all(e);
+    for &ti in on.as_slice() {
         let Some(&t) = tris.get(ti as usize) else { continue };
         // Turn the triangle so the side comes first, as it winds: [a, b, c].
-        let Some([a, b, c]) = (0..3).map(|k| rot3(t, k)).find(|[a, b, _]| key(*a, *b) == e) else { continue };
+        let [a, b, c] = if edge_key(t[0], t[1]) == e {
+            t
+        } else if edge_key(t[1], t[2]) == e {
+            [t[1], t[2], t[0]]
+        } else if edge_key(t[2], t[0]) == e {
+            [t[2], t[0], t[1]]
+        } else {
+            continue;
+        };
         let new = tris.len() as u32;
         if let Some(slot) = tris.get_mut(ti as usize) {
             *slot = [a, m, c];
         }
         tris.push([m, b, c]);
-        retag(sides, b, c, ti, new);
-        sides.entry(key(a, m)).or_default().push(ti);
-        sides.entry(key(m, b)).or_default().push(new);
-        let mc = sides.entry(key(m, c)).or_default();
-        mc.push(ti);
-        mc.push(new);
-        touched.extend([ti, new]);
+        sides.retag(edge_key(b, c), ti, new);
+        sides.push(edge_key(a, m), ti);
+        sides.push(edge_key(m, b), new);
+        let mc = edge_key(m, c);
+        sides.push(mc, ti);
+        sides.push(mc, new);
+        if let Some(q) = queue.as_deref_mut() {
+            q.push(ti);
+            q.push(new);
+        }
     }
-    touched
 }
 
 /// The sharpest corner (radians) a flip may make.
 const MIN_FLIP_ANGLE: f64 = 1e-3;
+/// Safe lower cosine bound for [`MIN_FLIP_ANGLE`]: `acos(0.999999) ≈ 1.414e-3 > 1e-3`.
+/// Any dot product `<= COS_MIN_FLIP_LO` is guaranteed to have angle `> MIN_FLIP_ANGLE`.
+const COS_MIN_FLIP_LO: f64 = 0.999_999;
+
+/// Centroid surface evaluation computed once per triangle: facet normal deviation cosine (and
+/// lazily computed angle), alignment with surface normal (for upright check), and normal sag at
+/// the centroid.
+#[derive(Clone, Copy)]
+struct TriMetrics {
+    cos_dev: f64,
+    dev: f64,
+    dot_n: Option<f64>,
+    off: f64,
+}
+
+impl TriMetrics {
+    #[inline]
+    fn dev_value(&mut self) -> f64 {
+        if self.dev.is_nan() {
+            self.dev = if self.cos_dev == 1.0 { 0.0 } else { det::acos(self.cos_dev) };
+        }
+        self.dev
+    }
+}
+
+#[inline]
+fn area_uv(uv: &[[f64; 2]], t: [u32; 3]) -> f64 {
+    match (uv.get(t[0] as usize), uv.get(t[1] as usize), uv.get(t[2] as usize)) {
+        (Some(&a), Some(&b), Some(&c)) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]),
+        _ => 0.0,
+    }
+}
+
+#[inline]
+fn corner_sharp(u: Vec3, v: Vec3) -> bool {
+    let d = u.dot(v).clamp(-1.0, 1.0);
+    d > COS_MIN_FLIP_LO && det::acos(d) < MIN_FLIP_ANGLE
+}
+
+/// Whether either `n1 = [a, d, c]` or `n2 = [d, b, c]` has a corner sharper than [`MIN_FLIP_ANGLE`].
+#[inline]
+fn pair_has_sharp_angle(pa: Vec3, pb: Vec3, pc: Vec3, pd: Vec3) -> bool {
+    let (Some(ad), Some(dc), Some(ca), Some(db), Some(bc)) = (
+        (pd - pa).normalized(),
+        (pc - pd).normalized(),
+        (pa - pc).normalized(),
+        (pb - pd).normalized(),
+        (pc - pb).normalized(),
+    ) else {
+        return true;
+    };
+    corner_sharp(ad, -ca)
+        || corner_sharp(dc, -ad)
+        || corner_sharp(ca, -dc)
+        || corner_sharp(db, dc)
+        || corner_sharp(bc, -db)
+        || corner_sharp(-dc, -bc)
+}
+
+#[inline]
+fn metrics_fast(
+    fast: &mut FastSurface<'_>,
+    poles: &Poles,
+    pole_cache: &mut PoleCache,
+    pos: &[Vec3],
+    uv: &[[f64; 2]],
+    t: [u32; 3],
+) -> TriMetrics {
+    let (Some(&a), Some(&b), Some(&c), Some(&qa), Some(&qb), Some(&qc)) = (
+        pos.get(t[0] as usize),
+        pos.get(t[1] as usize),
+        pos.get(t[2] as usize),
+        uv.get(t[0] as usize),
+        uv.get(t[1] as usize),
+        uv.get(t[2] as usize),
+    ) else {
+        return TriMetrics { cos_dev: 1.0, dev: 0.0, dot_n: Some(0.0), off: f64::INFINITY };
+    };
+    let m = pole_cache.mean3(poles, t[0], qa, t[1], qb, t[2], qc);
+    let cross_f = (b - a).cross(c - a);
+    let center = (a + b + c) * (1.0 / 3.0);
+    match fast.derivs(m[0], m[1]) {
+        Some((x, su, sv)) => {
+            let sn = su.cross(sv);
+            let dot_n = Some(cross_f.dot(sn));
+            match sn.normalized() {
+                Some(n) => {
+                    let (cos_dev, dev) = match cross_f.normalized() {
+                        Some(f) => {
+                            let c_dev = f.dot(n).abs().clamp(0.0, 1.0);
+                            (c_dev, if c_dev == 1.0 { 0.0 } else { f64::NAN })
+                        }
+                        None => (1.0, 0.0),
+                    };
+                    TriMetrics { cos_dev, dev, dot_n, off: (x - center).dot(n).abs() }
+                }
+                None => TriMetrics { cos_dev: 1.0, dev: 0.0, dot_n, off: x.dist(center) },
+            }
+        }
+        None => TriMetrics { cos_dev: 1.0, dev: 0.0, dot_n: None, off: Vec3::ZERO.dist(center) },
+    }
+}
 
 /// Flip the sides inside a face's triangulation (as [`refine`] takes it) where the two triangles
 /// on a side lie closer along the surface the other way: their facets turn less from the surface
@@ -421,140 +874,197 @@ pub(crate) fn flip(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[Vec
     if !(tol.is_finite() && tol > 0.0) || tris.len() < 2 {
         return;
     }
+    let mut fast = FastSurface::new(s);
     let pos: Vec<Vec3> = uv
         .iter()
         .enumerate()
-        .map(|(i, q)| fixed.get(i).copied().unwrap_or_else(|| s.derivs(q[0], q[1]).map_or(Vec3::ZERO, |d| d.0)))
+        .map(|(i, q)| fixed.get(i).copied().unwrap_or_else(|| at_fast(&mut fast, *q)))
         .collect();
     flip_with_pos(s, tol, poles, &pos, uv, tris);
 }
 
 /// [`flip`] reusing the evaluated 3D vertex positions `pos` already computed by [`refine`].
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn flip_with_pos(s: &super::poles::Face, tol: f64, poles: &Poles, pos: &[Vec3], uv: &[[f64; 2]], tris: &mut [[u32; 3]]) {
+    let mut pole_flags = Vec::new();
+    flip_impl(s, tol, poles, pos, uv, tris, None, &mut pole_flags);
+}
+
+fn flip_impl(
+    s: &super::poles::Face,
+    tol: f64,
+    poles: &Poles,
+    pos: &[Vec3],
+    uv: &[[f64; 2]],
+    tris: &mut [[u32; 3]],
+    reused_sides: Option<EdgeMap>,
+    pole_flags: &mut Vec<u8>,
+) {
     if !(tol.is_finite() && tol > 0.0) || tris.len() < 2 {
         return;
     }
-    let mean = |qs: &[[f64; 2]]| poles.mean(qs);
-    let p = |i: u32| pos.get(i as usize).copied();
-    let q = |i: u32| uv.get(i as usize).copied();
-    let off = |m: [f64; 2], c: Vec3| match s.derivs(m[0], m[1]) {
-        Some((x, su, sv)) => su.cross(sv).normalized().map_or_else(|| x.dist(c), |n| (x - c).dot(n).abs()),
-        None => Vec3::ZERO.dist(c),
-    };
-    // Twice the signed area in (u, v).
-    let area_uv = |t: [u32; 3]| match (q(t[0]), q(t[1]), q(t[2])) {
-        (Some(a), Some(b), Some(c)) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]),
-        _ => 0.0,
-    };
-    // The triangle's smallest angle in 3D.
-    let min_angle = |t: [u32; 3]| -> f64 {
-        let (Some(a), Some(b), Some(c)) = (p(t[0]), p(t[1]), p(t[2])) else { return 0.0 };
-        let angle = |o: Vec3, x: Vec3, y: Vec3| match ((x - o).normalized(), (y - o).normalized()) {
-            (Some(u), Some(v)) => det::acos(u.dot(v).clamp(-1.0, 1.0)),
-            _ => 0.0,
-        };
-        angle(a, b, c).min(angle(b, c, a)).min(angle(c, a, b))
-    };
-    // Centroid surface evaluation computed once per triangle: facet normal deviation, alignment
-    // with surface normal (for upright check), and normal sag at the centroid.
-    #[derive(Clone, Copy)]
-    struct TriMetrics {
-        dev: f64,
-        dot_n: Option<f64>,
-        off: f64,
+    let mut fast = FastSurface::new(s);
+    let mut pole_cache = PoleCache { flags: std::mem::take(pole_flags) };
+    if pole_cache.flags.len() < uv.len() {
+        pole_cache.flags.resize(uv.len(), 0);
     }
-    let metrics = |t: [u32; 3]| -> TriMetrics {
-        let (Some(a), Some(b), Some(c), Some(qa), Some(qb), Some(qc)) = (p(t[0]), p(t[1]), p(t[2]), q(t[0]), q(t[1]), q(t[2])) else {
-            return TriMetrics { dev: 0.0, dot_n: Some(0.0), off: f64::INFINITY };
-        };
-        let m = mean(&[qa, qb, qc]);
-        let cross_f = (b - a).cross(c - a);
-        let center = (a + b + c) * (1.0 / 3.0);
-        match s.derivs(m[0], m[1]) {
-            Some((x, su, sv)) => {
-                let sn = su.cross(sv);
-                let dot_n = Some(cross_f.dot(sn));
-                match sn.normalized() {
-                    Some(n) => {
-                        let dev = cross_f.normalized().map_or(0.0, |f| det::acos(f.dot(n).abs().clamp(0.0, 1.0)));
-                        TriMetrics { dev, dot_n, off: (x - center).dot(n).abs() }
-                    }
-                    None => TriMetrics { dev: 0.0, dot_n, off: x.dist(center) },
-                }
-            }
-            None => TriMetrics { dev: 0.0, dot_n: None, off: Vec3::ZERO.dist(center) },
-        }
-    };
-    let mut sides: BitsMap<(u32, u32), Vec<u32>> = BitsMap::with_capacity_and_hasher(tris.len() * 2, std::hash::BuildHasherDefault::default());
-    for (ti, t) in tris.iter().enumerate() {
-        for [a, b, _] in (0..3).map(|k| rot3(*t, k)) {
-            sides.entry(key(a, b)).or_default().push(ti as u32);
-        }
-    }
-    let mut queue: Vec<(u32, u32)> = sides.iter().filter(|(_, ts)| ts.len() == 2).map(|(e, _)| *e).collect();
-    queue.sort_unstable();
+    let mut sides = reused_sides.unwrap_or_else(|| EdgeMap::from_tris(tris));
+    let mut queue = sides.normalize_and_collect_interior();
     let mut budget = tris.len().saturating_mul(8);
     // Each triangle's centroid metrics, until it is flipped.
     let mut metrics_of: Vec<Option<TriMetrics>> = vec![None; tris.len()];
+    let degree = 1f64.to_radians();
+    // Safe upper cosine bound for `degree`: any `cos_dev >= cos_deg_hi` is guaranteed to have
+    // `det::acos(cos_dev) < degree`, avoiding `acos` on smooth triangles.
+    let cos_deg_hi = (det::cos(degree) + 1e-12).min(1.0);
     while let Some(e) = queue.pop() {
         if budget == 0 {
             break;
         }
-        let Some(&[t1, t2]) = sides.get(&e).map(|v| v.as_slice()) else { continue };
+        let Some([t1, t2]) = sides.two(e) else { continue };
         let (Some(&ta), Some(&tb)) = (tris.get(t1 as usize), tris.get(t2 as usize)) else { continue };
         // [a, b, c] on one side of a -> b, [b, a, d] on the other.
-        let Some([a, b, c]) = (0..3).map(|k| rot3(ta, k)).find(|[a, b, _]| key(*a, *b) == e) else { continue };
-        let Some(d) = tb.iter().copied().find(|&v| v != a && v != b) else { continue };
-        if c == d || sides.contains_key(&key(c, d)) {
+        let [a, b, c] = if edge_key(ta[0], ta[1]) == e {
+            ta
+        } else if edge_key(ta[1], ta[2]) == e {
+            [ta[1], ta[2], ta[0]]
+        } else if edge_key(ta[2], ta[0]) == e {
+            [ta[2], ta[0], ta[1]]
+        } else {
+            continue;
+        };
+        let d = if tb[0] != a && tb[0] != b {
+            tb[0]
+        } else if tb[1] != a && tb[1] != b {
+            tb[1]
+        } else if tb[2] != a && tb[2] != b {
+            tb[2]
+        } else {
+            continue;
+        };
+        if c == d {
             continue;
         }
         let (n1, n2) = ([a, d, c], [d, b, c]);
-        let sign = area_uv(ta).signum();
-        if sign == 0.0 || area_uv(tb).signum() != sign || area_uv(n1) * sign <= 0.0 || area_uv(n2) * sign <= 0.0 {
+        let sign = area_uv(uv, ta).signum();
+        if sign == 0.0 || area_uv(uv, tb).signum() != sign || area_uv(uv, n1) * sign <= 0.0 || area_uv(uv, n2) * sign <= 0.0 {
+            continue;
+        }
+        let cd = edge_key(c, d);
+        if sides.contains_key(cd) {
             continue;
         }
         // The pair the other way must lie closer along the surface (its facets turn less from
         // the surface normal), by more than a degree: a pair within a degree of the surface is
         // left as the layout made it.
-        let mut cached = |ti: u32, t: [u32; 3]| match metrics_of.get(ti as usize).copied().flatten() {
+        let mut ma = match metrics_of.get(t1 as usize).copied().flatten() {
             Some(m) => m,
             None => {
-                let m = metrics(t);
-                if let Some(slot) = metrics_of.get_mut(ti as usize) {
+                let m = metrics_fast(&mut fast, poles, &mut pole_cache, pos, uv, ta);
+                if let Some(slot) = metrics_of.get_mut(t1 as usize) {
                     *slot = Some(m);
                 }
                 m
             }
         };
-        let (ma, mb) = (cached(t1, ta), cached(t2, tb));
-        let worse = ma.dev.max(mb.dev);
-        let degree = 1f64.to_radians();
-        if worse < degree {
+        let mut mb = match metrics_of.get(t2 as usize).copied().flatten() {
+            Some(m) => m,
+            None => {
+                let m = metrics_fast(&mut fast, poles, &mut pole_cache, pos, uv, tb);
+                if let Some(slot) = metrics_of.get_mut(t2 as usize) {
+                    *slot = Some(m);
+                }
+                m
+            }
+        };
+        if ma.cos_dev >= cos_deg_hi && mb.cos_dev >= cos_deg_hi {
             continue;
         }
-        let m1 = metrics(n1);
-        if m1.dev >= worse - degree {
-            continue;
-        }
-        let m2 = metrics(n2);
-        if m2.dev >= worse - degree {
-            continue;
-        }
-        // ... and have area in 3D (three corners on one line of a cone have none, however they
-        // lie in (u, v)).
-        if min_angle(n1).min(min_angle(n2)) < MIN_FLIP_ANGLE {
-            continue;
-        }
-        if !(m1.dot_n.is_none_or(|v| v * sign > 0.0) && m2.dot_n.is_none_or(|v| v * sign > 0.0)) {
-            continue;
-        }
-        let (Some(pa), Some(pb), Some(pc), Some(pd), Some(qa), Some(qb), Some(qc), Some(qd)) = (p(a), p(b), p(c), p(d), q(a), q(b), q(c), q(d))
-        else {
+        let worse = if ma.cos_dev >= cos_deg_hi {
+            let db = mb.dev_value();
+            if let Some(slot) = metrics_of.get_mut(t2 as usize) {
+                *slot = Some(mb);
+            }
+            if db < degree {
+                continue;
+            }
+            db
+        } else if mb.cos_dev >= cos_deg_hi {
+            let da = ma.dev_value();
+            if let Some(slot) = metrics_of.get_mut(t1 as usize) {
+                *slot = Some(ma);
+            }
+            if da < degree {
+                continue;
+            }
+            da
+        } else {
+            let da = ma.dev_value();
+            let db = mb.dev_value();
+            if let Some(slot) = metrics_of.get_mut(t1 as usize) {
+                *slot = Some(ma);
+            }
+            if let Some(slot) = metrics_of.get_mut(t2 as usize) {
+                *slot = Some(mb);
+            }
+            let w = da.max(db);
+            if w < degree {
+                continue;
+            }
+            w
+        };
+        let (Some(&pa), Some(&pb), Some(&pc), Some(&pd), Some(&qa), Some(&qb), Some(&qc), Some(&qd)) = (
+            pos.get(a as usize),
+            pos.get(b as usize),
+            pos.get(c as usize),
+            pos.get(d as usize),
+            uv.get(a as usize),
+            uv.get(b as usize),
+            uv.get(c as usize),
+            uv.get(d as usize),
+        ) else {
             continue;
         };
-        let allowed = tol.max(off(mean(&[qa, qb]), (pa + pb) * 0.5)).max(ma.off).max(mb.off);
-        if off(mean(&[qc, qd]), (pc + pd) * 0.5) > allowed || m1.off > allowed || m2.off > allowed {
+        // Check 3D angle floor before evaluating candidate centroids on the surface.
+        if pair_has_sharp_angle(pa, pb, pc, pd) {
             continue;
+        }
+        let limit_dev = worse - degree;
+        let worse_cos = ma.cos_dev.min(mb.cos_dev);
+        let mut m1 = metrics_fast(&mut fast, poles, &mut pole_cache, pos, uv, n1);
+        if !m1.dot_n.is_none_or(|v| v * sign > 0.0) {
+            continue;
+        }
+        if m1.cos_dev <= worse_cos || m1.dev_value() >= limit_dev {
+            continue;
+        }
+        let mut m2 = metrics_fast(&mut fast, poles, &mut pole_cache, pos, uv, n2);
+        if !m2.dot_n.is_none_or(|v| v * sign > 0.0) {
+            continue;
+        }
+        if m2.cos_dev <= worse_cos || m2.dev_value() >= limit_dev {
+            continue;
+        }
+        let base_allowed = tol.max(ma.off).max(mb.off);
+        if m1.off <= base_allowed && m2.off <= base_allowed {
+            let new_off = off_fast(&mut fast, pole_cache.mean2(poles, c, qc, d, qd), (pc + pd) * 0.5);
+            if new_off > base_allowed {
+                let old_off = off_fast(&mut fast, pole_cache.mean2(poles, a, qa, b, qb), (pa + pb) * 0.5);
+                let allowed = tol.max(old_off).max(ma.off).max(mb.off);
+                if new_off > allowed {
+                    continue;
+                }
+            }
+        } else {
+            let old_off = off_fast(&mut fast, pole_cache.mean2(poles, a, qa, b, qb), (pa + pb) * 0.5);
+            let allowed = tol.max(old_off).max(ma.off).max(mb.off);
+            if m1.off > allowed || m2.off > allowed {
+                continue;
+            }
+            let new_off = off_fast(&mut fast, pole_cache.mean2(poles, c, qc, d, qd), (pc + pd) * 0.5);
+            if new_off > allowed {
+                continue;
+            }
         }
         budget -= 1;
         if let Some(slot) = metrics_of.get_mut(t1 as usize) {
@@ -569,13 +1079,18 @@ pub(crate) fn flip_with_pos(s: &super::poles::Face, tol: f64, poles: &Poles, pos
         if let Some(slot) = tris.get_mut(t2 as usize) {
             *slot = n2;
         }
-        sides.remove(&e);
-        sides.insert(key(c, d), vec![t1, t2]);
+        sides.remove(e);
+        sides.insert_two(cd, t1, t2);
         // a-d moves from t2 to t1, b-c from t1 to t2.
-        retag(&mut sides, a, d, t2, t1);
-        retag(&mut sides, b, c, t1, t2);
-        queue.extend([key(a, d), key(d, b), key(b, c), key(c, a)].into_iter().filter(|s| sides.get(s).is_some_and(|ts| ts.len() == 2)));
+        sides.retag(edge_key(a, d), t2, t1);
+        sides.retag(edge_key(b, c), t1, t2);
+        for next in [edge_key(a, d), edge_key(d, b), edge_key(b, c), edge_key(c, a)] {
+            if sides.has_two(next) {
+                queue.push(next);
+            }
+        }
     }
+    *pole_flags = pole_cache.flags;
 }
 
 #[cfg(test)]

@@ -43,7 +43,7 @@ impl Hasher for BitsHasher {
         self.write_u64(u64::from(x));
     }
     fn write_usize(&mut self, x: usize) {
-        self.write(&x.to_le_bytes());
+        self.write_u64(x as u64);
     }
 }
 
