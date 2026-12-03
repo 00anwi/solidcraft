@@ -2853,8 +2853,9 @@ fn largest_loop(sizes: &[Option<(f64, f64)>]) -> Option<usize> {
 /// The signed area a closed loop of pcurves encloses in (u, v), integrated along the curves, and
 /// an estimate of the integration's error: half of the integral of `(u - u0) dv - (v - v0) du`
 /// (Green), with `(u0, v0)` the loop's first point. Each edge is integrated knot span by knot span
-/// (the curve is smooth within a span) by an adaptive eight-point Gauss–Legendre rule: a piece is
-/// halved until its halves agree with it, so a rational arc is measured to rounding however its
+/// (the curve is smooth within a span) by an eight-point Gauss–Legendre rule, exact on a polynomial
+/// span of degree at most [`GREEN_EXACT_DEGREE`] (halved once, the halves' disagreement its rounding
+/// error), adaptive on a rational one: a piece is halved until its halves agree with it, so a rational arc is measured to rounding however its
 /// parameter runs, and where the halving budget ends first the disagreement left is the reported
 /// error. Halves agree once they differ by rounding: relative to the piece, or to `scale` (the
 /// loop's rough area, [`loop_area`]) for a piece that adds little. A gap between one edge's end
@@ -2881,6 +2882,16 @@ fn loop_area_integrated(l: &[(u32, bool)], pcs: &[Curve2], scale: f64) -> Option
         let knots = match c {
             Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. } => knots,
         };
+        // A polynomial piece of degree p has a Green integrand of degree 2p - 1, which the
+        // eight-point rule takes exactly up to p = 8: its halves differ from it by rounding alone,
+        // which halving again only repeats (where the integrand cancels, down to the depth or the
+        // budget: a fitted thread's loops took 100 000 pieces each). One halving then, its
+        // disagreement the error; a rational piece is refined as before.
+        let exact = match c {
+            Curve2::Spline { knots, points } => knots.len().checked_sub(points.len() + 1).is_some_and(|p| p <= GREEN_EXACT_DEGREE),
+            Curve2::RationalSpline { .. } => false,
+        };
+        let depth = if exact { 0 } else { GREEN_DEPTH };
         let mut breaks = vec![t0];
         breaks.extend(knots.iter().copied().filter(|k| *k > t0 && *k < t1));
         breaks.push(t1);
@@ -2889,7 +2900,7 @@ fn loop_area_integrated(l: &[(u32, bool)], pcs: &[Curve2], scale: f64) -> Option
         for span in breaks.windows(2) {
             let (a, b) = (*span.first()?, *span.get(1)?);
             let whole = green_piece(&kc, origin, a, b)?;
-            let (value, e) = green_adaptive(&kc, origin, [a, b], whole, floor, GREEN_DEPTH, &mut budget)?;
+            let (value, e) = green_adaptive(&kc, origin, [a, b], whole, floor, depth, &mut budget)?;
             edge += value;
             error += e;
         }
@@ -2906,6 +2917,9 @@ fn loop_area_integrated(l: &[(u32, bool)], pcs: &[Curve2], scale: f64) -> Option
 
 /// Most halvings of one piece in [`loop_area_integrated`].
 const GREEN_DEPTH: u32 = 40;
+/// The highest degree of a polynomial pcurve whose Green integrand (degree `2p - 1`) the
+/// eight-point Gauss–Legendre rule of [`green_piece`] integrates exactly (degree 15).
+const GREEN_EXACT_DEGREE: usize = 8;
 /// Most pieces [`loop_area_integrated`] integrates for one loop.
 const GREEN_BUDGET: usize = 100_000;
 
