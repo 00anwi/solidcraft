@@ -2875,6 +2875,9 @@ fn loop_area_integrated(l: &[(u32, bool)], pcs: &[Curve2], scale: f64) -> Option
     let mut previous_end: Option<[f64; 2]> = None;
     for (&(_, forward), c) in l.iter().zip(pcs) {
         let [t0, t1] = c.interval()?;
+        // the kernel's form once for the edge: each point converted again would copy the whole
+        // curve, and a fitted pcurve of thousands of spans is evaluated thousands of times
+        let kc = solidcore_convert::curve2(c);
         let knots = match c {
             Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. } => knots,
         };
@@ -2885,8 +2888,8 @@ fn loop_area_integrated(l: &[(u32, bool)], pcs: &[Curve2], scale: f64) -> Option
         let mut edge = 0.0;
         for span in breaks.windows(2) {
             let (a, b) = (*span.first()?, *span.get(1)?);
-            let whole = green_piece(c, origin, a, b)?;
-            let (value, e) = green_adaptive(c, origin, [a, b], whole, floor, GREEN_DEPTH, &mut budget)?;
+            let whole = green_piece(&kc, origin, a, b)?;
+            let (value, e) = green_adaptive(&kc, origin, [a, b], whole, floor, GREEN_DEPTH, &mut budget)?;
             edge += value;
             error += e;
         }
@@ -2907,14 +2910,14 @@ const GREEN_DEPTH: u32 = 40;
 const GREEN_BUDGET: usize = 100_000;
 
 /// `(u - u0) v' - (v - v0) u'` of `c` over `[a, b]` by eight-point Gauss–Legendre.
-fn green_piece(c: &Curve2, origin: [f64; 2], a: f64, b: f64) -> Option<f64> {
+fn green_piece(c: &solidcore::eval::Curve2, origin: [f64; 2], a: f64, b: f64) -> Option<f64> {
     const NODES: &[f64] = &[0.1834346424956498, 0.525532409916329, 0.7966664774136267, 0.9602898564975363];
     const WEIGHTS: &[f64] = &[0.362683783378362, 0.3137066458778873, 0.2223810344533745, 0.1012285362903763];
     let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
     let mut sum = 0.0;
     for (x, w) in NODES.iter().zip(WEIGHTS) {
         for t in [mid - half * x, mid + half * x] {
-            let (p, d) = solidcore_ops::pcurve::eval_d1(c, t)?;
+            let (p, d) = solidcore::eval::pcurve::eval_d1(c, t)?;
             sum += w * half * ((p[0] - origin[0]) * d[1] - (p[1] - origin[1]) * d[0]);
         }
     }
@@ -2924,7 +2927,7 @@ fn green_piece(c: &Curve2, origin: [f64; 2], a: f64, b: f64) -> Option<f64> {
 /// [`green_piece`] over `[a, b]` (`whole` its value there) refined by halving until the halves
 /// agree with the whole to rounding (relative, or within `floor`), at most `depth` times and within
 /// `budget` pieces: the value, and the disagreement left where the refining ended early.
-fn green_adaptive(c: &Curve2, origin: [f64; 2], [a, b]: [f64; 2], whole: f64, floor: f64, depth: u32, budget: &mut usize) -> Option<(f64, f64)> {
+fn green_adaptive(c: &solidcore::eval::Curve2, origin: [f64; 2], [a, b]: [f64; 2], whole: f64, floor: f64, depth: u32, budget: &mut usize) -> Option<(f64, f64)> {
     let m = 0.5 * (a + b);
     let (left, right) = (green_piece(c, origin, a, m)?, green_piece(c, origin, m, b)?);
     *budget = budget.saturating_sub(2);
