@@ -2722,9 +2722,7 @@ impl Batches {
                 Ok(())
             }
             Some(reason) => {
-                if had_tess
-                    && let Some(retired) = retired_meshes
-                {
+                if had_tess && let Some(retired) = retired_meshes {
                     for (k, (_, m)) in next.resident {
                         if !self.resident.contains_key(&k) {
                             retired.push(m);
@@ -3623,14 +3621,17 @@ pub struct Renderer {
     hiz_kernel: Option<hiz::Kernel>,
     hiz_failed: bool,
     hiz: Option<hiz::Hiz>,
-    /// Previous depth pyramid kept alive until the next frame's `prepare_frame` when replaced in
-    /// `build_depth_pyramid`, so a cull recorded earlier in the same encoder never submits against
-    /// a destroyed texture.
-    retired_hiz: Option<hiz::Hiz>,
+    /// Previous depth pyramids kept alive until after `paint_view` runs (so the host submits the
+    /// encoder before they are destroyed on the next frame's `prepare_frame`), even when multiple
+    /// viewport callbacks prepare in the same frame before `queue.submit`.
+    retired_hiz: Vec<hiz::Hiz>,
     /// Newly evaluated `GpuMesh`es from a rolled-back scene upload, kept alive until the next
-    /// frame so compute dispatches recorded before the failure never submit against destroyed
-    /// buffers.
+    /// frame after `paint_view` so compute dispatches recorded before the failure never submit
+    /// against destroyed buffers.
     retired_meshes: Vec<Arc<crate::GpuMesh>>,
+    /// Set by `paint_view` once the current frame's `prepare` phase has finished; cleared by the
+    /// first `prepare_frame` of the next frame right before draining `retired_hiz`/`retired_meshes`.
+    retired_ready: std::sync::atomic::AtomicBool,
     hiz_generation: u64,
     /// The picture slot the pyramid was built for (a pyramid is one picture's depth).
     hiz_slot: u64,
@@ -4801,8 +4802,9 @@ impl Renderer {
                 hiz_kernel: None,
                 hiz_failed: false,
                 hiz: None,
-                retired_hiz: None,
+                retired_hiz: Vec::new(),
                 retired_meshes: Vec::new(),
+                retired_ready: std::sync::atomic::AtomicBool::new(false),
                 hiz_generation: 0,
                 hiz_slot: 0,
                 frames: 0,
@@ -5452,10 +5454,14 @@ impl Renderer {
     fn prepare_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, frame: &Frame, isolated: bool) {
         let res = self;
         let cb = frame;
-        // Resources retired in the previous frame's encoder have been submitted by now: release
-        // them before allocating this frame's targets.
-        res.retired_hiz = None;
-        res.retired_meshes.clear();
+        // Resources retired in the previous frame's encoder have been submitted once `paint_view`
+        // ran for that frame: release them on the first `prepare_frame` of the next frame so
+        // multiple viewport callbacks preparing in the same frame never destroy each other's
+        // in-flight retired resources before `queue.submit`.
+        if res.retired_ready.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            res.retired_hiz.clear();
+            res.retired_meshes.clear();
+        }
         res.pic.isolated = isolated;
         if res.pic.product_highlights {
             res.pic.product_highlights = false;
@@ -5684,6 +5690,7 @@ impl Renderer {
 
     /// [`Renderer::paint`] for the view `slot` ([`Renderer::prepare_view`]).
     pub fn paint_view(&self, slot: u64, frame: &Frame, pass: &mut wgpu::RenderPass<'static>, viewport: [f32; 4]) {
+        self.retired_ready.store(true, std::sync::atomic::Ordering::Relaxed);
         let [x, y, w, h] = viewport;
         if !(w > 0.0 && h > 0.0) {
             return;
@@ -6360,7 +6367,7 @@ impl Renderer {
             self.hiz_kernel = hiz::Kernel::new(device, samples);
             self.hiz_failed = self.hiz_kernel.is_none();
             if let Some(old) = self.hiz.take() {
-                self.retired_hiz = Some(old);
+                self.retired_hiz.push(old);
             }
         }
         let Some(kernel) = &self.hiz_kernel else { return };
@@ -6378,13 +6385,13 @@ impl Renderer {
             match allocated(device, || hiz::Hiz::new(device, kernel, &depth, size, self.hiz_generation)) {
                 Ok(hiz) => {
                     if let Some(old) = self.hiz.replace(hiz) {
-                        self.retired_hiz = Some(old);
+                        self.retired_hiz.push(old);
                     }
                 }
                 Err(e) => {
                     log::warn!("hidden placements are drawn while the view moves: the GPU refused the depth pyramid: {e}");
                     if let Some(old) = self.hiz.take() {
-                        self.retired_hiz = Some(old);
+                        self.retired_hiz.push(old);
                     }
                     self.hiz_failed = true;
                     return;
@@ -7125,12 +7132,8 @@ mod tests {
         };
         assert!(!indirect::supported(&device), "test exercises standalone instanced_tris path");
         let make_mesh = |seed: u8| {
-            let tris = Arc::new(SharedTris {
-                vertices: vec![seed; 3 * SHARED_SIZE],
-                indices: vec![0, 1, 2],
-                flat: false,
-                bounds: [[0.0; 3], [1.0; 3]],
-            });
+            let tris =
+                Arc::new(SharedTris { vertices: vec![seed; 3 * SHARED_SIZE], indices: vec![0, 1, 2], flat: false, bounds: [[0.0; 3], [1.0; 3]] });
             InstancedMesh {
                 key: u64::from(seed),
                 tris,
@@ -7160,11 +7163,7 @@ mod tests {
         assert_eq!(batches.instanced_tris.len(), 2);
         assert_eq!(batches.uploads.geometry, mesh_bytes, "only newly added mesh_b should upload");
 
-        let sc3 = GpuScene {
-            instanced: vec![mesh_a.clone(), mesh_b.clone()],
-            hover_instanced: vec![mesh_a],
-            ..GpuScene::default()
-        };
+        let sc3 = GpuScene { instanced: vec![mesh_a.clone(), mesh_b.clone()], hover_instanced: vec![mesh_a], ..GpuScene::default() };
         *slot.lock().unwrap() = Some(sc3);
         batches.take(&device, &queue, &r.uniform, &r.uniform_bgl, 3, &slot, None, false).unwrap();
         assert_eq!(batches.instanced_tris.len(), 2);

@@ -638,7 +638,8 @@ impl TessGpu {
         let count = u32::try_from(n).map_err(|_| GpuError::Failed("batch too large".into()))?;
         let queue = &self.queue;
         let params = GpuBuf::new(tess_buffer::<[u32; 4]>(d, queue, "tess params", bytes_u32(&[count, 0, 0, 0]), wgpu::BufferUsages::UNIFORM)?);
-        let surfaces = GpuBuf::new(tess_buffer::<[u32; SURFACE_WORDS]>(d, queue, "tess surfaces", bytes_u32(&packed.surfaces), wgpu::BufferUsages::STORAGE)?);
+        let surfaces =
+            GpuBuf::new(tess_buffer::<[u32; SURFACE_WORDS]>(d, queue, "tess surfaces", bytes_u32(&packed.surfaces), wgpu::BufferUsages::STORAGE)?);
         let data = GpuBuf::new(tess_buffer::<f32>(d, queue, "tess data", bytes_f32(&packed.data), wgpu::BufferUsages::STORAGE)?);
         let verts = GpuBuf::new(tess_buffer::<[u32; VERTEX_WORDS]>(d, queue, "tess vertices", bytes_u32(vertices), wgpu::BufferUsages::STORAGE)?);
         let size = (n as u64) * VERTEX_STRIDE;
